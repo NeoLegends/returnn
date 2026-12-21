@@ -4717,6 +4717,9 @@ class PackedBackend(Backend[PackedRawTensor]):
         Along the innermost packed dim a plain truncation/shift is a re-layout gather:
         output frame i of a sequence reads input frame start + i of the same sequence
         (e.g. the pad-then-slice pattern that builds chunk history).
+        It expects every output sequence within its input sequence,
+        so the result holds at most the frames of the source,
+        which bounds its buffer when static traceable.
         Anything else takes the generic dim-aware route.
         """
         kwargs = dict(axis=axis, start=start, end=end, step=step, size=size, out_dim=out_dim)
@@ -4731,7 +4734,14 @@ class PackedBackend(Backend[PackedRawTensor]):
         ):
             raw = _raw(source)
             indices = rf.range_over_dim(out_dim, device=raw.inner.device) + (start or 0)
-            return _gather_relayout(source, raw, indices=indices, clip_to_valid=False, out_spatial_dim=out_dim)
+            return _gather_relayout(
+                source,
+                raw,
+                indices=indices,
+                clip_to_valid=False,
+                out_spatial_dim=out_dim,
+                out_content_bound=raw.content_bound,
+            )
         return _dim_aware_call("slice", (source,), kwargs)
 
     @staticmethod
@@ -5347,7 +5357,13 @@ def _read_rows_at_frames(raw: PackedRawTensor, *, rows: Tensor, frame: Tensor, f
 
 
 def _gather_relayout(
-    source: Tensor, raw: PackedRawTensor, *, indices: Tensor, clip_to_valid: bool, out_spatial_dim: Dim
+    source: Tensor,
+    raw: PackedRawTensor,
+    *,
+    indices: Tensor,
+    clip_to_valid: bool,
+    out_spatial_dim: Dim,
+    out_content_bound: Optional[int] = None,
 ) -> Tensor:
     """
     Gather along the innermost packed dim with indices that bring their own spatial dim,
@@ -5364,12 +5380,14 @@ def _gather_relayout(
     :param indices: positions within the sequence, see :func:`_gather_relayout_out_dim`
     :param clip_to_valid: clip the positions into each sequence
     :param out_spatial_dim: the innermost packed dim of the result
+    :param out_content_bound: a proven bound of the frames of the result, if the caller has one,
+        see :func:`_gather_out_packed_dim`
     :return: packed over (batch, out_spatial_dim)
     """
     batch = raw.orig_dims[0]
     dev = raw.inner.device
     out_lens = out_spatial_dim.get_size_tensor(device=dev)
-    out_packed_dim = _gather_out_packed_dim(raw, out_spatial_dim, out_lens, batch, dev)
+    out_packed_dim = _gather_out_packed_dim(raw, out_spatial_dim, out_lens, batch, dev, content_bound=out_content_bound)
     helper = PackedRawTensor(
         inner=rf.zeros([out_packed_dim], dtype="int32", device=dev),
         packed_dim=out_packed_dim,
@@ -5485,7 +5503,13 @@ def _clip_into_seqs(raw: PackedRawTensor, idx: Tensor, *, seq: Tensor) -> Tensor
 
 
 def _gather_out_packed_dim(
-    in_raw: PackedRawTensor, out_spatial_dim: Dim, out_lens: Tensor, batch: Dim, dev: str
+    in_raw: PackedRawTensor,
+    out_spatial_dim: Dim,
+    out_lens: Tensor,
+    batch: Dim,
+    dev: str,
+    *,
+    content_bound: Optional[int] = None,
 ) -> Dim:
     """
     :param in_raw: the packing gathered from
@@ -5493,14 +5517,23 @@ def _gather_out_packed_dim(
     :param out_lens: its per-sequence lengths, on the data device
     :param batch: the outer packed dim
     :param dev: the data device
+    :param content_bound: a proven bound of the frames of the result, e.g. for a slice,
+        whose lengths do not follow those of the input, so that the capacity ratio does not bound them
     :return: the packed dim for a re-laid-out gather.
         Static when tracing, since a captured buffer size must not vary per batch;
         the exact total otherwise.
-        The static size is the input content bound scaled by the capacity ratio,
+        The static size is the given content bound, at most the padded size of the result
+        (see :func:`_packed_total_bound`).
+        Without one, it is the input content bound scaled by the capacity ratio,
         plus one frame per sequence for the per-sequence rounding up a stride can cost.
     """
     if not rf.is_static_traceable():
         return Dim(rf.copy_to_device(rf.reduce_sum(out_lens, axis=batch), dev), name="gather_packed")
+    if content_bound is not None:
+        n_seqs = batch.get_dim_value_tensor()
+        assert isinstance(n_seqs, int), f"packed gather: static traceable needs a bounded batch dim, got {batch}"
+        padded = _packed_total_bound(out_spatial_dim, in_raw, n_seqs)
+        return Dim(content_bound if padded is None else min(content_bound, padded), name="gather_packed")
     in_spatial_dim = in_raw.orig_dims[-1]
     # noinspection PyProtectedMember
     in_cap = in_spatial_dim.capacity or in_spatial_dim._derived_capacity()
