@@ -288,6 +288,31 @@ def test_slice_packed_time_shift():
     _assert_equal_non_padded(out_p, ref, batch_dim, time_dim)
 
 
+
+def test_slice_packed_time_static_traceable_more_frames_per_seq_than_the_capacity_ratio():
+    # e.g. the encoder frames cut to the labels of each sequence:
+    # the lengths of the result do not follow those of the source,
+    # so the ratio of the capacities is no bound of its total, the total of the source is
+    rf.select_backend_torch()
+    n_seq_cap, buf, cap, out_cap = 4, 16, 20, 4
+    b_dim = Dim(n_seq_cap, name="batch")
+    lens = torch.tensor([4] * n_seq_cap, dtype=torch.int32)
+    sd = Dim(Tensor("len", dims=[b_dim], dtype="int32", raw_tensor=lens), name="time")
+    sd.capacity = cap
+    out_dim = Dim(Tensor("out_len", dims=[b_dim], dtype="int32", raw_tensor=lens.clone()), name="labels")
+    out_dim.capacity = out_cap
+    packed_dim = Dim(buf, name="packed")
+    flat = Tensor("flat", dims=[packed_dim], dtype="float32", raw_tensor=torch.arange(buf, dtype=torch.float32))
+    x = packed.pack_import(flat, batch_dim=b_dim, spatial_dim=sd, packed_dim=packed_dim)
+    with rf.set_static_traceable_ctx():
+        out, _ = rf.slice(x, axis=sd, size=out_dim, out_dim=out_dim)
+    assert packed.is_packed(out)
+    raw = out.raw_tensor
+    assert raw.orig_dims == (b_dim, out_dim)
+    assert raw.packed_dim.dimension >= buf, f"buffer {raw.packed_dim}"
+    # dense layout: the sequences one after another, each its first frames of the source
+    assert raw.inner.raw_tensor[:buf].tolist() == list(range(buf))
+
 def test_merge_dims_packed_with_static():
     # un-chunking: merge the innermost packed dim with a static inner dim back to one time axis
     rf.select_backend_torch()
